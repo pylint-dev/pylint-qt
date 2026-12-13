@@ -168,7 +168,9 @@ def _looks_like_subscripted_signal(node: nodes.Attribute) -> bool:
         return False
     if node.parent.value is not node:
         return False
-    return _get_qt_binding(node) is not None
+    if _get_qt_binding(node) is None:
+        return False
+    return _is_signal_attribute(node, include_function_defs=True)
 
 
 def _looks_like_signal_class_attribute(node: nodes.Attribute) -> bool:
@@ -264,11 +266,89 @@ def _infer_subscripted_signal(
 
     Handles overloaded signal selection:
         spinbox.valueChanged[int].connect(handler)
+
+    A subscripted attribute is only a signal when the attribute itself is one.
+    A subscript on any other Qt attribute (for example ``boxes[0]``) must keep
+    the default inference, so verify the attribute before returning a template.
     """
+    if not _is_signal_attribute(node, include_function_defs=True):
+        raise UseInferenceDefault
     return _infer_signal_instance(node)
 
 
-def _infer_signal_class_attribute(  # pylint: disable=too-many-branches,too-many-nested-blocks
+def _assigned_value(attr_node: nodes.AssignName) -> nodes.NodeNG | None:
+    """Return the value assigned to a class or instance attribute."""
+    parent = attr_node.parent
+    if isinstance(parent, nodes.Assign):
+        return parent.value
+    if isinstance(parent, nodes.AnnAssign):
+        return parent.value
+    return None
+
+
+def _value_is_signal(value_node: nodes.NodeNG) -> bool:
+    """Return whether value_node infers to a Qt signal type."""
+    try:
+        for attr_val in value_node.infer():
+            if isinstance(attr_val, Instance):
+                # pylint: disable-next=protected-access
+                if attr_val._proxied.qname() in _ALL_SIGNAL_QNAMES:
+                    return True
+    except InferenceError:
+        pass
+    return False
+
+
+def _class_has_signal_attribute(
+    cls: nodes.ClassDef, attrname: str, *, include_function_defs: bool
+) -> bool:
+    """Return whether cls defines attrname as a Qt signal."""
+    try:
+        mro = cls.mro()
+    except (NotImplementedError, TypeError):
+        mro = [cls]
+
+    for ancestor in mro:
+        if not isinstance(ancestor, nodes.ClassDef):
+            continue
+        for attr_node in ancestor.locals.get(attrname, ()):
+            if include_function_defs and isinstance(attr_node, nodes.FunctionDef):
+                if _looks_like_qt_signal_functiondef(attr_node):
+                    return True
+            elif isinstance(attr_node, nodes.AssignName):
+                value_node = _assigned_value(attr_node)
+                if value_node is not None and _value_is_signal(value_node):
+                    return True
+
+    instance_attrs = getattr(cls, "instance_attrs", None)
+    if isinstance(instance_attrs, dict):
+        for attr_node in instance_attrs.get(attrname, ()):
+            if isinstance(attr_node, nodes.AssignName):
+                value_node = _assigned_value(attr_node)
+                if value_node is not None and _value_is_signal(value_node):
+                    return True
+    return False
+
+
+def _is_signal_attribute(node: nodes.Attribute, *, include_function_defs: bool) -> bool:
+    """Return whether node refers to a Qt signal."""
+    try:
+        for val in node.expr.infer():
+            if not isinstance(val, Instance):
+                continue
+            cls = val._proxied  # pylint: disable=protected-access
+            if not isinstance(cls, nodes.ClassDef):
+                continue
+            if _class_has_signal_attribute(
+                cls, node.attrname, include_function_defs=include_function_defs
+            ):
+                return True
+    except InferenceError:
+        pass
+    return False
+
+
+def _infer_signal_class_attribute(
     node: nodes.Attribute,
     ctx: InferenceContext | None = None,  # pylint: disable=unused-argument
 ) -> Iterator[InferenceResult]:
@@ -287,57 +367,9 @@ def _infer_signal_class_attribute(  # pylint: disable=too-many-branches,too-many
     understand the descriptor protocol. This function provides a SignalTemplate
     instance instead.
     """
-    attrname = node.attrname
-
-    try:
-        for val in node.expr.infer():
-            if not isinstance(val, Instance):
-                continue
-
-            cls = val._proxied  # pylint: disable=protected-access
-            if not isinstance(cls, nodes.ClassDef):
-                continue
-
-            # Check the full MRO for the signal attribute (handles inheritance)
-            try:
-                mro = cls.mro()
-            except (NotImplementedError, TypeError):
-                mro = [cls]
-
-            for ancestor in mro:
-                if not isinstance(ancestor, nodes.ClassDef):
-                    continue
-                if attrname not in ancestor.locals:
-                    continue
-
-                for attr_node in ancestor.locals[attrname]:
-                    if not isinstance(attr_node, nodes.AssignName):
-                        continue
-
-                    # Handle both Assign and AnnAssign
-                    parent = attr_node.parent
-                    if isinstance(parent, nodes.Assign):
-                        value_node = parent.value
-                    elif isinstance(parent, nodes.AnnAssign) and parent.value:
-                        value_node = parent.value
-                    else:
-                        continue
-
-                    # Verify this is actually a Qt signal
-                    try:
-                        for attr_val in value_node.infer():
-                            if isinstance(attr_val, Instance):
-                                # pylint: disable-next=protected-access
-                                if attr_val._proxied.qname() in _ALL_SIGNAL_QNAMES:
-                                    return _infer_signal_instance(node)
-                    except InferenceError:
-                        pass
-
-    except InferenceError:
-        pass
-
-    # Fall back to default inference
-    raise UseInferenceDefault
+    if not _is_signal_attribute(node, include_function_defs=False):
+        raise UseInferenceDefault
+    return _infer_signal_instance(node)
 
 
 # -----------------------------------------------------------------------------
